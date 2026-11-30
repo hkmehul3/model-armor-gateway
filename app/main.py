@@ -1,17 +1,21 @@
-"""FastAPI application for the Model Armor LLM Security Gateway."""
+"""FastAPI application for the Model Armor Multi-Cloud & Multi-Model LLM Security Gateway."""
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from app import __version__
 from app.config import Settings, get_settings
 from app.engine.pipeline import GuardrailPipeline, TemplateNotFoundError
+from app.engine.streaming import StreamingGuardrailScanner
+from app.observability.prometheus import PrometheusRegistry
 from app.schemas import (
     ArmorGatewayMetadata,
     AuditEntry,
@@ -24,12 +28,15 @@ from app.schemas import (
     HealthResponse,
     MetricsResponse,
     PolicyTemplate,
+    ProvidersStatusResponse,
+    RoutingMetadata,
     SanitizePromptRequest,
     SanitizeResponseRequest,
     ScreeningReport,
 )
 from app.storage.redis_store import GuardrailStore
 from app.upstream.client import UpstreamClient, create_upstream_client
+from app.upstream.router import AllProvidersFailedError, MultiCloudModelRouter
 
 
 def _resolve_tenant(
@@ -53,13 +60,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         store = GuardrailStore(cfg)
         await store.connect()
+        prometheus = PrometheusRegistry()
         upstream = create_upstream_client(cfg)
-        pipeline = GuardrailPipeline(cfg, store)
+        pipeline = GuardrailPipeline(cfg, store, prometheus=prometheus)
 
         app.state.settings = cfg
         app.state.store = store
         app.state.upstream = upstream
         app.state.pipeline = pipeline
+        app.state.prometheus = prometheus
         try:
             yield
         finally:
@@ -70,8 +79,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title=cfg.app_name,
         version=__version__,
         description=(
-            "Low-latency Model Armor-style LLM security gateway for prompt injection defense, "
-            "PII/secret screening & redaction, Redis caching/rate-limiting, and output guardrails."
+            "Distributed multi-cloud & multi-model Model Armor-style LLM security gateway: "
+            "prompt injection defense, PII/secret redaction, real-time SSE streaming guardrails, "
+            "circuit-breaking cross-cloud failover (GCP Vertex, AWS Bedrock, Azure OpenAI), "
+            "Redis Lua access control, and Prometheus observability."
         ),
         lifespan=lifespan,
     )
@@ -126,6 +137,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             version=__version__,
         )
 
+    @app.get("/v1/providers/status", response_model=ProvidersStatusResponse, tags=["routing"])
+    async def providers_status(request: Request) -> ProvidersStatusResponse:
+        settings_obj: Settings = request.app.state.settings
+        upstream: UpstreamClient = request.app.state.upstream
+        if isinstance(upstream, MultiCloudModelRouter):
+            return ProvidersStatusResponse(
+                failover_enabled=settings_obj.multi_cloud_failover_enabled,
+                default_chain=upstream.default_chain,
+                providers=upstream.get_status(),
+            )
+        return ProvidersStatusResponse(
+            failover_enabled=False,
+            default_chain=[settings_obj.upstream_provider],
+            providers=[],
+        )
+
     @app.post("/v1/sanitize/prompt", response_model=ScreeningReport, tags=["guardrails"])
     async def sanitize_prompt(
         payload: SanitizePromptRequest,
@@ -154,6 +181,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["X-Armor-Decision"] = report.decision.value
         response.headers["X-Armor-Cache"] = "HIT" if report.cache_hit else "MISS"
         response.headers["X-Armor-Latency-Ms"] = f"{report.latency_ms:.3f}"
+        if report.degraded:
+            response.headers["X-Armor-Degraded"] = "true"
         return report
 
     @app.post("/v1/sanitize/response", response_model=ScreeningReport, tags=["guardrails"])
@@ -184,6 +213,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["X-Armor-Decision"] = report.decision.value
         response.headers["X-Armor-Cache"] = "HIT" if report.cache_hit else "MISS"
         response.headers["X-Armor-Latency-Ms"] = f"{report.latency_ms:.3f}"
+        if report.degraded:
+            response.headers["X-Armor-Degraded"] = "true"
         return report
 
     @app.post(
@@ -198,13 +229,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         x_tenant_id: str | None = Header(default=None),
         x_api_key: str | None = Header(default=None),
     ):
-        """OpenAI-compatible LLM proxy protected by bidirectional Model Armor guardrails."""
+        """OpenAI-compatible multi-cloud LLM proxy with bidirectional + streaming guardrails."""
         t_start = time.perf_counter()
         tenant_id = _resolve_tenant(request, x_tenant_id, x_api_key)
         await _enforce_access_controls(request, response, tenant_id)
 
         pipeline: GuardrailPipeline = request.app.state.pipeline
         upstream: UpstreamClient = request.app.state.upstream
+        prometheus: PrometheusRegistry = request.app.state.prometheus
+        settings_obj: Settings = request.app.state.settings
         request_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
 
         # Extract user messages and untrusted tool outputs for ingress screening
@@ -214,7 +247,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         combined_user_text = "\n".join(m.content for m in user_messages) if user_messages else ""
 
         if not combined_user_text and not tool_contexts:
-            raise HTTPException(status_code=400, detail="At least one user or tool message is required.")
+            raise HTTPException(
+                status_code=400, detail="At least one user or tool message is required."
+            )
 
         screen_target = combined_user_text or tool_contexts[0]
         extra_ctx = tool_contexts if combined_user_text else tool_contexts[1:]
@@ -259,6 +294,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         # Build sanitized messages for upstream (redact PII in user messages if needed)
         forwarded_messages: list[ChatMessage] = []
+        tpl = await pipeline.resolve_template(payload.template_id)
         if input_report.was_redacted and len(user_messages) == 1:
             for msg in payload.messages:
                 if msg.role == "user":
@@ -268,9 +304,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 else:
                     forwarded_messages.append(msg)
         elif input_report.was_redacted:
-            # Redact each user message individually so multi-turn structure is preserved
             pii_detector = pipeline._pii
-            tpl = await pipeline.resolve_template(payload.template_id)
             for msg in payload.messages:
                 if msg.role == "user":
                     f_list = pii_detector.inspect(msg.content, entity_types=tpl.pii_entity_types)
@@ -282,18 +316,235 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             forwarded_messages = list(payload.messages)
 
-        # Call upstream LLM
+        sys_fp = system_messages[0][:80] if system_messages and len(system_messages[0]) >= 16 else None
+
+        # --- Real-Time Streaming SSE Path ---
+        if payload.stream:
+            routing_meta: RoutingMetadata | None = None
+            try:
+                if isinstance(upstream, MultiCloudModelRouter):
+                    token_iter, routing_meta = await upstream.open_stream_routed(
+                        model=payload.model,
+                        messages=forwarded_messages,
+                        temperature=payload.temperature,
+                        max_tokens=payload.max_tokens,
+                        preferred_provider=payload.provider,
+                        fallback_providers=payload.fallback_providers,
+                    )
+                    if routing_meta.fallback_used:
+                        prometheus.observe_failover(
+                            routing_meta.selected_provider, routing_meta.cloud
+                        )
+                else:
+                    raw_text = await upstream.generate(
+                        model=payload.model,
+                        messages=forwarded_messages,
+                        temperature=payload.temperature,
+                        max_tokens=payload.max_tokens,
+                    )
+
+                    async def _chunked(text: str) -> AsyncIterator[str]:
+                        for i in range(0, len(text), 16):
+                            yield text[i : i + 16]
+
+                    token_iter = _chunked(raw_text)
+            except AllProvidersFailedError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "all_upstream_providers_unavailable",
+                        "attempts": exc.attempts,
+                        "provider_errors": exc.errors,
+                    },
+                ) from exc
+
+            scanner = StreamingGuardrailScanner(
+                template=tpl,
+                injection_detector=pipeline._injection,
+                pii_detector=pipeline._pii,
+                system_prompt_fingerprint=sys_fp,
+                holdback_chars=settings_obj.stream_holdback_chars,
+                overlap_chars=settings_obj.stream_overlap_chars,
+            )
+
+            created_ts = int(time.time())
+
+            async def _sse_generator() -> AsyncIterator[str]:
+                aborted = False
+                try:
+                    async for raw_chunk in token_iter:
+                        ev = scanner.process_chunk(raw_chunk)
+                        if ev.blocked:
+                            aborted = True
+                            abort_frame = {
+                                "id": request_id,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": payload.model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": "content_filter",
+                                    }
+                                ],
+                                "armor": {
+                                    "decision": "BLOCK",
+                                    "reason": ev.block_reason,
+                                    "routing": (
+                                        routing_meta.model_dump(mode="json")
+                                        if routing_meta
+                                        else None
+                                    ),
+                                },
+                            }
+                            yield f"data: {json.dumps(abort_frame)}\n\n"
+                            yield "data: [DONE]\n\n"
+                            return
+                        if ev.delta_text:
+                            frame = {
+                                "id": request_id,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": payload.model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": ev.delta_text},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                            yield f"data: {json.dumps(frame)}\n\n"
+
+                    tail_ev = scanner.flush()
+                    if tail_ev.blocked:
+                        aborted = True
+                        abort_frame = {
+                            "id": request_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": payload.model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {},
+                                    "finish_reason": "content_filter",
+                                }
+                            ],
+                            "armor": {
+                                "decision": "BLOCK",
+                                "reason": tail_ev.block_reason,
+                                "routing": (
+                                    routing_meta.model_dump(mode="json")
+                                    if routing_meta
+                                    else None
+                                ),
+                            },
+                        }
+                        yield f"data: {json.dumps(abort_frame)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+
+                    if tail_ev.delta_text:
+                        frame = {
+                            "id": request_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": payload.model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": tail_ev.delta_text},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(frame)}\n\n"
+
+                    done_frame = {
+                        "id": request_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": payload.model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "armor": {
+                            "decision": scanner.build_report().decision.value,
+                            "chunks_inspected": scanner.chunks_inspected,
+                            "routing": (
+                                routing_meta.model_dump(mode="json") if routing_meta else None
+                            ),
+                        },
+                    }
+                    yield f"data: {json.dumps(done_frame)}\n\n"
+                    yield "data: [DONE]\n\n"
+                finally:
+                    out_report = scanner.build_report()
+                    prometheus.observe_stream(aborted=aborted)
+                    prometheus.observe_screening(
+                        direction="stream",
+                        decision=out_report.decision.value,
+                        latency_ms=out_report.latency_ms,
+                        cache_hit=False,
+                    )
+                    try:
+                        await pipeline._record_event(tenant_id, out_report)
+                    except Exception:
+                        pass
+
+            stream_headers = {
+                "Cache-Control": "no-cache",
+                "X-Armor-Stream": "true",
+                "X-Armor-Decision": "STREAMING",
+            }
+            if routing_meta is not None:
+                stream_headers["X-Armor-Provider"] = routing_meta.selected_provider
+                stream_headers["X-Armor-Cloud"] = routing_meta.cloud
+                stream_headers["X-Armor-Failover"] = "true" if routing_meta.fallback_used else "false"
+            return StreamingResponse(
+                _sse_generator(),
+                media_type="text/event-stream",
+                headers=stream_headers,
+            )
+
+        # --- Unary (Non-Streaming) Multi-Cloud Routed Path ---
         t_up = time.perf_counter()
-        raw_output = await upstream.generate(
-            model=payload.model,
-            messages=forwarded_messages,
-            temperature=payload.temperature,
-            max_tokens=payload.max_tokens,
-        )
+        routing_meta = None
+        try:
+            if isinstance(upstream, MultiCloudModelRouter):
+                routed = await upstream.generate_routed(
+                    model=payload.model,
+                    messages=forwarded_messages,
+                    temperature=payload.temperature,
+                    max_tokens=payload.max_tokens,
+                    preferred_provider=payload.provider,
+                    fallback_providers=payload.fallback_providers,
+                )
+                raw_output = routed.text
+                routing_meta = routed.routing
+                if routing_meta.fallback_used:
+                    prometheus.observe_failover(
+                        routing_meta.selected_provider, routing_meta.cloud
+                    )
+            else:
+                raw_output = await upstream.generate(
+                    model=payload.model,
+                    messages=forwarded_messages,
+                    temperature=payload.temperature,
+                    max_tokens=payload.max_tokens,
+                )
+        except AllProvidersFailedError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "all_upstream_providers_unavailable",
+                    "attempts": exc.attempts,
+                    "provider_errors": exc.errors,
+                },
+            ) from exc
         upstream_ms = round((time.perf_counter() - t_up) * 1000.0, 3)
 
-        # Egress screening (include system prompt fingerprint if a system message was present)
-        sys_fp = system_messages[0][:80] if system_messages and len(system_messages[0]) >= 16 else None
+        # Egress screening
         output_report = await pipeline.screen(
             raw_output,
             Direction.OUTPUT,
@@ -307,13 +558,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         overhead_ms = round(max(0.0, total_ms - upstream_ms), 3)
 
         if output_report.decision == GuardrailDecision.BLOCK:
+            block_headers = {
+                "X-Armor-Decision": "BLOCK",
+                "X-Armor-Cache": "HIT" if output_report.cache_hit else "MISS",
+                "X-Armor-Latency-Ms": f"{overhead_ms:.3f}",
+            }
+            if routing_meta is not None:
+                block_headers["X-Armor-Provider"] = routing_meta.selected_provider
+                block_headers["X-Armor-Cloud"] = routing_meta.cloud
+                block_headers["X-Armor-Failover"] = "true" if routing_meta.fallback_used else "false"
             return JSONResponse(
                 status_code=422,
-                headers={
-                    "X-Armor-Decision": "BLOCK",
-                    "X-Armor-Cache": "HIT" if output_report.cache_hit else "MISS",
-                    "X-Armor-Latency-Ms": f"{overhead_ms:.3f}",
-                },
+                headers=block_headers,
                 content={
                     "error": {
                         "type": "guardrail_output_blocked",
@@ -325,6 +581,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         template_id=output_report.template_id,
                         input_report=input_report,
                         output_report=output_report,
+                        routing=routing_meta,
                         total_gateway_overhead_ms=overhead_ms,
                         upstream_latency_ms=upstream_ms,
                     ).model_dump(mode="json"),
@@ -339,6 +596,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["X-Armor-Decision"] = final_decision.value
         response.headers["X-Armor-Cache"] = "HIT" if input_report.cache_hit else "MISS"
         response.headers["X-Armor-Latency-Ms"] = f"{overhead_ms:.3f}"
+        if routing_meta is not None:
+            response.headers["X-Armor-Provider"] = routing_meta.selected_provider
+            response.headers["X-Armor-Cloud"] = routing_meta.cloud
+            response.headers["X-Armor-Failover"] = "true" if routing_meta.fallback_used else "false"
 
         return ChatCompletionResponse(
             id=request_id,
@@ -356,6 +617,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 template_id=input_report.template_id,
                 input_report=input_report,
                 output_report=output_report,
+                routing=routing_meta,
                 total_gateway_overhead_ms=overhead_ms,
                 upstream_latency_ms=upstream_ms,
             ),
@@ -389,6 +651,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             storage_backend=store.backend_name,
             counters=counters,
             active_templates=[t.template_id for t in templates],
+        )
+
+    @app.get("/metrics", response_class=PlainTextResponse, tags=["observability"])
+    async def prometheus_metrics(request: Request) -> PlainTextResponse:
+        prometheus: PrometheusRegistry = request.app.state.prometheus
+        upstream: UpstreamClient = request.app.state.upstream
+        statuses = upstream.get_status() if isinstance(upstream, MultiCloudModelRouter) else ()
+        return PlainTextResponse(
+            content=prometheus.render(statuses),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
     @app.get("/v1/audit/recent", response_model=list[AuditEntry], tags=["observability"])

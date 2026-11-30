@@ -324,6 +324,32 @@ async def run_benchmarks(
             tenant_prefix="bench-chat",
         )
 
+        # 4b. Multi-Cloud SSE Streaming Guardrail (/v1/chat/completions stream=true)
+        stream_payloads = [
+            {
+                "model": "gemini-2.5-flash" if i % 2 == 0 else "claude-3-7-sonnet",
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": "You are a helpful financial support assistant."},
+                    {
+                        "role": "user",
+                        "content": f"Explain request #{i} [SIMULATE_STREAM_SPLIT_PII]",
+                    },
+                ],
+                "template_id": "default-strict",
+                "bypass_cache": True,
+            }
+            for i in range(n_requests)
+        ]
+        s_stream = await run_scenario(
+            client,
+            "chat_completions_sse_stream",
+            "/v1/chat/completions",
+            stream_payloads,
+            concurrency=1,
+            tenant_prefix="bench-stream",
+        )
+
         # 5. Concurrent Load Test (N requests at C concurrency, mixed warm/cold)
         conc_payloads = [
             {
@@ -360,6 +386,7 @@ async def run_benchmarks(
                 asdict(s_warm),
                 asdict(s_out_pii),
                 asdict(s_chat),
+                asdict(s_stream),
                 asdict(s_conc),
             ],
             "detection_quality": quality,

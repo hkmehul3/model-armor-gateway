@@ -12,7 +12,7 @@ async def test_health_endpoint(client: httpx.AsyncClient) -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
-    assert body["upstream_provider"] == "mock"
+    assert body["upstream_provider"] == "router"
 
 
 @pytest.mark.asyncio

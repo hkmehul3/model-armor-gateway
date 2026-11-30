@@ -1,3 +1,3 @@
-"""Model Armor-style low-latency LLM security gateway."""
+"""Model Armor-style distributed multi-cloud & multi-model LLM security gateway."""
 
-__version__ = "0.1.0"
+__version__ = "2.0.0"

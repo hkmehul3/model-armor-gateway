@@ -9,6 +9,7 @@ import httpx
 
 from app.config import Settings
 from app.schemas import ChatMessage
+from app.upstream.router import MultiCloudModelRouter
 
 
 class UpstreamClient(Protocol):
@@ -105,10 +106,13 @@ class OpenAIUpstreamClient:
 
 
 def create_upstream_client(settings: Settings) -> UpstreamClient:
-    if settings.upstream_provider.lower() == "openai":
+    provider = settings.upstream_provider.lower()
+    if provider == "openai":
         return OpenAIUpstreamClient(
             base_url=settings.upstream_base_url,
             api_key=settings.upstream_api_key,
             timeout_seconds=settings.upstream_timeout_seconds,
         )
-    return MockUpstreamClient(simulated_latency_ms=settings.upstream_mock_latency_ms)
+    if provider == "mock":
+        return MockUpstreamClient(simulated_latency_ms=settings.upstream_mock_latency_ms)
+    return MultiCloudModelRouter(settings)
