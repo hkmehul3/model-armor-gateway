@@ -1,0 +1,26 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  gateway:
+    build: .
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      ARMOR_REDIS_URL: redis://redis:6379/0
+      ARMOR_REDIS_FALLBACK_TO_MEMORY: "false"
+      ARMOR_UPSTREAM_PROVIDER: mock
+      ARMOR_CACHE_ENABLED: "true"
+      ARMOR_RATE_LIMIT_ENABLED: "true"
+      ARMOR_STRIKE_LOCKOUT_ENABLED: "true"
+    ports:
+      - "8000:8000"
